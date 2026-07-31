@@ -16,8 +16,11 @@ use App\Services\BookingService;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Log;
 use Inertia\Inertia;
 use Inertia\Response;
+use RuntimeException;
+use Symfony\Component\HttpFoundation\Response as SymfonyResponse;
 
 final class BookingController extends Controller
 {
@@ -65,7 +68,7 @@ final class BookingController extends Controller
         ]);
     }
 
-    public function store(StoreBookingRequest $request, BookingService $service): RedirectResponse
+    public function store(StoreBookingRequest $request, BookingService $service): SymfonyResponse
     {
         $validated = $request->validated();
         $type = BookingType::from($validated['type']);
@@ -82,12 +85,32 @@ final class BookingController extends Controller
             notes: $validated['notes'] ?? null,
         );
 
-        $booking = $service->create($request->user(), $data);
-        $checkoutUrl = $booking->payments->first()?->checkout_url;
+        try {
+            $booking = $service->create($request->user(), $data);
+        } catch (RuntimeException $exception) {
+            Log::warning('Não foi possível concluir a criação do checkout da locação.', [
+                'user_id' => $request->user()->id,
+                'room_id' => $validated['room_id'],
+                'message' => $exception->getMessage(),
+            ]);
 
-        return $checkoutUrl
-            ? redirect()->away($checkoutUrl)
-            : redirect()->route('bookings.show', $booking)->with('error', 'Não foi possível abrir o pagamento.');
+            return back()
+                ->withInput()
+                ->with('error', $exception->getMessage());
+        }
+
+        $checkoutUrl = $booking->payments()
+            ->whereNotNull('checkout_url')
+            ->latest()
+            ->value('checkout_url');
+
+        if (! is_string($checkoutUrl) || trim($checkoutUrl) === '') {
+            return redirect()
+                ->route('bookings.show', $booking)
+                ->with('error', 'A locação foi criada, mas o link de pagamento não foi encontrado.');
+        }
+
+        return Inertia::location(trim($checkoutUrl));
     }
 
     public function show(Booking $booking, SignatureProvider $signatureProvider): Response
